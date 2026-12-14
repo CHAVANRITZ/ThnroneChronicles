@@ -801,9 +801,9 @@ async def main(do_upload: bool = False):
     print(f"Rendered {out_mp4}")
 
     if do_upload:
-        vid_id = upload_short(out_mp4, script, privacy_status="private")
-        yt_base = "https://" + "[youtube.com/shorts/](https://youtube.com/shorts/)"
-        print(f"Uploaded private Short: {yt_base}{vid_id}")
+        vid_id = upload_short(out_mp4, script, privacy_status="public")
+        yt_base = "https://" + "youtube.com/shorts/"
+        print(f"Uploaded public Short: {yt_base}{vid_id}")
         mark_topic_posted(topic, topics_file)
         print("Updated topics.json")
 
