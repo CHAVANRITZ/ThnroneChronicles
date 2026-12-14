@@ -60,6 +60,12 @@ PRONUNCIATION_MAP: dict[str, str] = {
 }
 
 
+class TopicBatch(BaseModel):
+    topics: list[str] = Field(
+        description="10 distinct, intriguing A Song of Ice and Fire / Fire & Blood vs TV show lore topics"
+    )
+
+
 class CharacterEntry(BaseModel):
     name: str = Field(
         description="Lowercase full character, dragon, or castle name, e.g. 'aegon targaryen'"
@@ -138,6 +144,76 @@ def _apply_tts_pronunciation(text: str) -> str:
 
     pattern = r"\b(" + "|".join(re.escape(k) for k in PRONUNCIATION_MAP) + r")\b"
     return re.sub(pattern, _replace, text, flags=re.IGNORECASE)
+
+
+async def refill_topic_queue(
+    topics_path: Path = Path("topics.json"),
+    batch_size: int = 10,
+    retries: int = 4,
+) -> list[str]:
+    """Automatically generates new ASOIAF lore topics when queue is empty, avoiding posted topics."""
+    data = {"queue": [], "posted": []}
+    if topics_path.exists():
+        data = json.loads(topics_path.read_text(encoding="utf-8"))
+
+    posted: list[str] = data.get("posted", [])
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is missing; cannot auto-refill topics.json.")
+
+    already_covered = "\n".join(f"- {t}" for t in posted[-150:]) or "- none yet"
+    schema_json = json.dumps(TopicBatch.model_json_schema(), indent=2)
+    prompt = (
+        f"Generate {batch_size} fresh, high-retention YouTube Shorts lore topic titles for 'Throne Chronicles', "
+        "covering George R.R. Martin's A Song of Ice and Fire, Fire & Blood, and A Knight of the Seven Kingdoms "
+        "(including book-vs-TV-show differences, dragon lore, Targaryen history, Stark/Lannister secrets, and prophecies).\n"
+        "Format each title cleanly like:\n"
+        "- 'Why Maegor the Cruel Built the Red Keep's Secret Tunnels'\n"
+        "- 'Blood and Cheese: Book vs. House of the Dragon Differences'\n\n"
+        f"Do NOT repeat or closely duplicate any of these already-posted topics:\n{already_covered}\n\n"
+        f"Return ONLY valid JSON matching this schema:\n{schema_json}"
+    )
+
+    client = genai.Client(api_key=api_key)
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    posted_lower = {t.strip().lower() for t in posted}
+
+    for attempt in range(1, retries + 1):
+        model_name = models_to_try[(attempt - 1) % len(models_to_try)]
+        try:
+            print(f"Queue empty — generating {batch_size} new lore topics with {model_name}...")
+            cfg = types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=TopicBatch,
+            )
+            response = await asyncio.wait_for(
+                asyncio.to_thread(
+                    client.models.generate_content,
+                    model=model_name,
+                    contents=prompt,
+                    config=cfg,
+                ),
+                timeout=60.0,
+            )
+            raw = _strip_code_fences(response.text or "")
+            batch = TopicBatch.model_validate_json(raw)
+            new_topics = [
+                t.strip()
+                for t in batch.topics
+                if t.strip() and t.strip().lower() not in posted_lower
+            ]
+            if new_topics:
+                data["queue"] = new_topics
+                data["posted"] = posted
+                topics_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                print(f"Added {len(new_topics)} new topics to {topics_path}.")
+                return new_topics
+        except Exception as exc:
+            print(f"Topic generation attempt {attempt}/{retries} failed: {exc}")
+            if attempt < retries:
+                await asyncio.sleep(3 * attempt)
+
+    raise RuntimeError("Failed to auto-refill topics.json after multiple attempts.")
 
 
 def load_character_bible(path: Path = Path("characters.json")) -> dict[str, str]:
@@ -345,7 +421,12 @@ def fetch_beat_image(
     out_path: Path,
     bible: dict[str, str],
     retries: int = 3,
+    force_regen: bool = False,
 ) -> Path:
+    if not force_regen and out_path.exists() and out_path.stat().st_size > 0:
+        print(f"Reusing existing image {out_path}")
+        return out_path
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
     api_token = os.environ.get("CF_API_TOKEN", "").strip()
@@ -364,7 +445,7 @@ def fetch_beat_image(
     prompt_str = inject_character_consistency(scene_prompt, bible)
     payload = {
         "prompt": prompt_str,
-        "steps": 6,
+        "steps": 4,
     }
 
     last_err: Exception | None = None
@@ -673,11 +754,10 @@ def mark_topic_posted(topic: str, topics_path: Path = Path("topics.json")) -> No
 async def main(do_upload: bool = False):
     topics_file = Path("topics.json")
     bible_file = Path("characters.json")
-    data = json.loads(topics_file.read_text(encoding="utf-8"))
+    data = json.loads(topics_file.read_text(encoding="utf-8")) if topics_file.exists() else {"queue": [], "posted": []}
     queue = data.get("queue", [])
     if not queue:
-        print("No topics left in queue.")
-        return
+        queue = await refill_topic_queue(topics_file, batch_size=10)
 
     topic = queue[0]
     bible = load_character_bible(bible_file)
@@ -729,4 +809,4 @@ async def main(do_upload: bool = False):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(do_upload=True))
+    asyncio.run(main(do_upload=False))
