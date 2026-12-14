@@ -711,14 +711,21 @@ def get_yt_service(
 def upload_short(
     video_path: Path,
     script: ShortScript,
-    privacy_status: str = "private",
+    privacy_status: str = "public",
 ) -> str:
     yt = get_yt_service()
     title = script.title if "#Shorts" in script.title else f"{script.title} #Shorts"
+    footer = (
+        "\n\nSubscribe to Throne Chronicles for daily A Song of Ice and Fire & "
+        "House of the Dragon lore.\n"
+        "#Shorts #GameOfThrones #HouseOfTheDragon #ASOIAF #FireAndBlood"
+    )
+    full_description = f"{script.description.strip()}{footer}"
+
     body = {
         "snippet": {
             "title": title[:100],
-            "description": script.description,
+            "description": full_description[:5000],
             "tags": script.tags[:15],
             "categoryId": "24",
         },
@@ -754,7 +761,11 @@ def mark_topic_posted(topic: str, topics_path: Path = Path("topics.json")) -> No
 async def main(do_upload: bool = False):
     topics_file = Path("topics.json")
     bible_file = Path("characters.json")
-    data = json.loads(topics_file.read_text(encoding="utf-8")) if topics_file.exists() else {"queue": [], "posted": []}
+    data = (
+        json.loads(topics_file.read_text(encoding="utf-8"))
+        if topics_file.exists()
+        else {"queue": [], "posted": []}
+    )
     queue = data.get("queue", [])
     if not queue:
         queue = await refill_topic_queue(topics_file, batch_size=10)
@@ -802,7 +813,7 @@ async def main(do_upload: bool = False):
 
     if do_upload:
         vid_id = upload_short(out_mp4, script, privacy_status="public")
-        yt_base = "https://" + "youtube.com/shorts/"
+        yt_base = "https://" + "[youtube.com/shorts/](https://youtube.com/shorts/)"
         print(f"Uploaded public Short: {yt_base}{vid_id}")
         mark_topic_posted(topic, topics_file)
         print("Updated topics.json")
