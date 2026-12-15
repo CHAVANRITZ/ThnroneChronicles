@@ -28,7 +28,8 @@ import requests
 load_dotenv(override=True)
 
 STYLE_ANCHOR = (
-    "Dark medieval fantasy digital oil painting, Westeros chronicle art, "
+    "Dark medieval fantasy digital oil painting, Westeros chronicle concept art, "
+    "sharp detailed facial features, symmetrical eyes, realistic human proportions, "
     "dramatic chiaroscuro lighting, moody storm clouds, ember accents, "
     "vertical 9:16 portrait framing, centered single focal subject"
 )
@@ -58,6 +59,13 @@ PRONUNCIATION_MAP: dict[str, str] = {
     "baratheon": "Buh-rath-ee-on",
     "lannister": "Lan-iss-ter",
     "daenerys": "Duh-nair-iss",
+    "velaryon": "Vuh-lair-ee-on",
+    "corlys": "Kor-liss",
+    "lucerys": "Loo-sair-iss",
+    "jacaerys": "Juh-kair-iss",
+    "meleys": "Muh-lays",
+    "caraxes": "Kuh-rax-eez",
+    "syrax": "Sigh-rax",
 }
 
 
@@ -82,8 +90,8 @@ class SceneBeat(BaseModel):
     )
     image_prompt: str = Field(
         description=(
-            "Simple single-subject scene description (one person, one dragon, or one castle) "
-            "using full character names, without style boilerplate or negative words"
+            "Close-up portrait or single-subject scene description (one face/bust portrait, "
+            "one dragon, or one fortress) using full character names, without style boilerplate or negative words"
         )
     )
     new_characters: list[CharacterEntry] = Field(
@@ -106,7 +114,10 @@ compare to Game of Thrones and House of the Dragon.
 - Hook the viewer calmly in beat 1.
 - Keep total narration around 130-155 words across 6-7 beats (~45-55 seconds at a calm pace).
 - Clearly distinguish book canon from TV adaptation changes when relevant.
-- In image_prompt, keep each shot focused on ONE clear subject (one character, one dragon, or one fortress)
+- In image_prompt, frame human characters as dramatic close-up head-and-shoulders portraits
+  (or dramatic rear silhouettes) so facial details render crisply; never place tiny distant faces
+  in wide crowd shots.
+- Keep each shot focused on ONE clear subject (one character, one dragon, or one fortress)
   using full names (e.g., 'Aegon Targaryen', 'Balerion', 'Harrenhal').
 - Never use plural words like 'heads', 'dragons', or 'wings' when describing a dragon, and never use
   words like 'no', 'without', 'extra', or 'cross' in image_prompt or new_characters.
@@ -282,7 +293,7 @@ def _fallback_script(topic: str) -> ShortScript:
                     "When Aegon Targaryen landed in Westeros, King Harren laughed "
                     "from inside Harrenhal's towering stone walls."
                 ),
-                image_prompt="Aegon Targaryen standing on a rocky cliff overlooking dark storm clouds",
+                image_prompt="Close-up portrait of Aegon Targaryen looking over dark storm clouds",
                 new_characters=[
                     CharacterEntry(
                         name="aegon targaryen",
@@ -417,14 +428,51 @@ async def make_script(
     return _fallback_script(topic)
 
 
-def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 5) -> Path:
-    encoded = quote(prompt_str, safe="")
-    pollinations_base = "https://" + "image.pollinations.ai/prompt/"
-    url = f"{pollinations_base}{encoded}?width=1080&height=1920&model=flux&nologo=true"
+def _fetch_hf_image(prompt_str: str, out_path: Path, hf_token: str, retries: int = 3) -> Path:
+    hf_base = "https://" + "router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell"
+    headers = {
+        "Authorization": f"Bearer {hf_token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "inputs": prompt_str,
+        "parameters": {
+            "width": 768,
+            "height": 1344,
+            "num_inference_steps": 4,
+        },
+    }
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
-            resp = requests.get(url, timeout=120)
+            resp = requests.post(hf_base, headers=headers, json=payload, timeout=120)
+            if resp.status_code == 503:
+                time.sleep(8 * attempt)
+                continue
+            if not resp.ok:
+                raise RuntimeError(f"HF HTTP {resp.status_code}: {resp.text[:250]}")
+            if len(resp.content) < 5000:
+                raise ValueError("Hugging Face returned an unexpectedly small payload.")
+            out_path.write_bytes(resp.content)
+            return out_path
+        except Exception as exc:
+            last_err = exc
+            if attempt < retries:
+                time.sleep(3 * attempt)
+    raise RuntimeError(f"Hugging Face image fetch failed after {retries} attempts: {last_err}")
+
+
+def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 5) -> Path:
+    encoded = quote(prompt_str, safe="")
+    pollinations_base = "https://" + "image.pollinations.ai/prompt/"
+    poll_key = os.environ.get("POLLINATIONS_API_KEY", "").strip()
+    key_param = f"&key={poll_key}" if poll_key else ""
+    url = f"{pollinations_base}{encoded}?width=768&height=1344&model=flux&nologo=true{key_param}"
+    headers = {"Authorization": f"Bearer {poll_key}"} if poll_key else {}
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.get(url, headers=headers, timeout=120)
             if resp.status_code == 402 or "FREE_LIMIT" in resp.text:
                 match = re.search(r"Retry after (\d+)s", resp.text)
                 wait_sec = (int(match.group(1)) + 3) if match else 47
@@ -459,6 +507,7 @@ def fetch_beat_image(
     prompt_str = inject_character_consistency(scene_prompt, bible)
     account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
     api_token = os.environ.get("CF_API_TOKEN", "").strip()
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
 
     if account_id and api_token:
         base_url = "https://" + "api.cloudflare.com/client/v4/accounts"
@@ -474,8 +523,8 @@ def fetch_beat_image(
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=120)
                 if resp.status_code == 429 or "4006" in resp.text:
-                    print("Cloudflare daily neuron quota reached — switching to Pollinations fallback...")
-                    return _fetch_pollinations_image(prompt_str, out_path, retries=retries)
+                    print("Cloudflare daily neuron quota reached — switching to fallback...")
+                    break
                 if not resp.ok:
                     raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
                 data = resp.json()
@@ -486,12 +535,19 @@ def fetch_beat_image(
                 return out_path
             except Exception as exc:
                 if "429" in str(exc) or "4006" in str(exc):
-                    print("Cloudflare daily neuron quota reached — switching to Pollinations fallback...")
-                    return _fetch_pollinations_image(prompt_str, out_path, retries=retries)
+                    print("Cloudflare daily neuron quota reached — switching to fallback...")
+                    break
                 if attempt < retries:
                     time.sleep(2 * attempt)
 
-    return _fetch_pollinations_image(prompt_str, out_path, retries=retries)
+    if hf_token:
+        try:
+            print("Generating watermark-free image via Hugging Face FLUX.1-schnell...")
+            return _fetch_hf_image(prompt_str, out_path, hf_token=hf_token, retries=retries)
+        except Exception as exc:
+            print(f"Hugging Face fallback failed ({exc}); trying Pollinations...")
+
+    return _fetch_pollinations_image(prompt_str, out_path, retries=5)
 
 
 async def make_audio_with_word_timings(
