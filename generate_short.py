@@ -419,10 +419,8 @@ async def make_script(
 
 def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 3) -> Path:
     encoded = quote(prompt_str, safe="")
-    url = (
-        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){encoded}"
-        "?width=1080&height=1920&model=flux&nologo=true"
-    )
+    pollinations_base = "https://" + "image.pollinations.ai/prompt/"
+    url = f"{pollinations_base}{encoded}?width=1080&height=1920&model=flux&nologo=true"
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
