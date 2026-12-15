@@ -472,11 +472,11 @@ def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 5)
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
-            resp = requests.get(url, headers=headers, timeout=120)
+            resp = requests.get(url, headers=headers, timeout=45)
             if resp.status_code == 402 or "FREE_LIMIT" in resp.text:
                 match = re.search(r"Retry after (\d+)s", resp.text)
                 wait_sec = (int(match.group(1)) + 3) if match else 47
-                print(f"Pollinations rate limit (1 img / 45s) — waiting {wait_sec}s...")
+                print(f"Pollinations rate limit — waiting {wait_sec}s...")
                 time.sleep(wait_sec)
                 continue
             if not resp.ok:
@@ -488,7 +488,7 @@ def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 5)
         except Exception as exc:
             last_err = exc
             if attempt < retries:
-                time.sleep(5 * attempt)
+                time.sleep(3 * attempt)
     raise RuntimeError(f"Pollinations fallback failed after {retries} attempts: {last_err}")
 
 
@@ -496,9 +496,50 @@ def fetch_beat_image(
     scene_prompt: str,
     out_path: Path,
     bible: dict[str, str],
-    retries: int = 3,
+    retries: int = 2,
     force_regen: bool = False,
 ) -> Path:
+    if not force_regen and out_path.exists() and out_path.stat().st_size > 0:
+        print(f"Reusing existing image {out_path}")
+        return out_path
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    prompt_str = inject_character_consistency(scene_prompt, bible)
+    account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
+    api_token = os.environ.get("CF_API_TOKEN", "").strip()
+
+    if account_id and api_token:
+        base_url = "https://" + "api.cloudflare.com/client/v4/accounts"
+        model_path = "ai/run/@cf/black-forest-labs/flux-1-schnell"
+        url = f"{base_url}/{account_id}/{model_path}"
+        headers = {
+            "Authorization": f"Bearer {api_token}",
+            "Content-Type": "application/json",
+        }
+        payload = {"prompt": prompt_str, "steps": 4}
+
+        for attempt in range(1, retries + 1):
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=45)
+                if resp.status_code == 429 or "4006" in resp.text:
+                    print("Cloudflare daily neuron quota reached — switching to Pollinations...")
+                    return _fetch_pollinations_image(prompt_str, out_path, retries=5)
+                if not resp.ok:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                data = resp.json()
+                b64_img = data.get("result", {}).get("image")
+                if not b64_img:
+                    raise ValueError(f"Unexpected Cloudflare AI response: {data}")
+                out_path.write_bytes(base64.b64decode(b64_img))
+                return out_path
+            except Exception as exc:
+                if "429" in str(exc) or "4006" in str(exc):
+                    print("Cloudflare daily neuron quota reached — switching to Pollinations...")
+                    return _fetch_pollinations_image(prompt_str, out_path, retries=5)
+                if attempt < retries:
+                    time.sleep(2 * attempt)
+
+    return _fetch_pollinations_image(prompt_str, out_path, retries=5)
     if not force_regen and out_path.exists() and out_path.stat().st_size > 0:
         print(f"Reusing existing image {out_path}")
         return out_path
