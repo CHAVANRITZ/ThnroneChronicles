@@ -417,7 +417,7 @@ async def make_script(
     return _fallback_script(topic)
 
 
-def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 3) -> Path:
+def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 5) -> Path:
     encoded = quote(prompt_str, safe="")
     pollinations_base = "https://" + "image.pollinations.ai/prompt/"
     url = f"{pollinations_base}{encoded}?width=1080&height=1920&model=flux&nologo=true"
@@ -425,6 +425,12 @@ def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 3)
     for attempt in range(1, retries + 1):
         try:
             resp = requests.get(url, timeout=120)
+            if resp.status_code == 402 or "FREE_LIMIT" in resp.text:
+                match = re.search(r"Retry after (\d+)s", resp.text)
+                wait_sec = (int(match.group(1)) + 3) if match else 47
+                print(f"Pollinations rate limit (1 img / 45s) — waiting {wait_sec}s...")
+                time.sleep(wait_sec)
+                continue
             if not resp.ok:
                 raise RuntimeError(f"Pollinations HTTP {resp.status_code}: {resp.text[:200]}")
             if len(resp.content) < 5000:
@@ -434,7 +440,7 @@ def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 3)
         except Exception as exc:
             last_err = exc
             if attempt < retries:
-                time.sleep(2 * attempt)
+                time.sleep(5 * attempt)
     raise RuntimeError(f"Pollinations fallback failed after {retries} attempts: {last_err}")
 
 
