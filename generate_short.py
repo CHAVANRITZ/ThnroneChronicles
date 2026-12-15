@@ -5,7 +5,6 @@ import os
 import re
 import time
 from pathlib import Path
-from urllib.parse import quote
 from dotenv import load_dotenv
 import edge_tts
 from google import genai
@@ -15,6 +14,7 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from huggingface_hub import InferenceClient
 from moviepy import (
     AudioFileClip,
     CompositeVideoClip,
@@ -28,10 +28,10 @@ import requests
 load_dotenv(override=True)
 
 STYLE_ANCHOR = (
-    "Dark medieval fantasy digital oil painting, Westeros chronicle concept art, "
-    "sharp detailed facial features, symmetrical eyes, realistic human proportions, "
-    "dramatic chiaroscuro lighting, moody storm clouds, ember accents, "
-    "vertical 9:16 portrait framing, centered single focal subject"
+    "Epic dark fantasy matte painting, Westeros chronicle concept art, "
+    "volumetric lighting, glowing ember highlights, atmospheric storm mist, "
+    "intricate scale and stone texture, rich oil brushwork, "
+    "vertical 9:16 composition, single clear focal subject"
 )
 VOICE_NAME = "en-US-AndrewNeural"
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
@@ -90,8 +90,9 @@ class SceneBeat(BaseModel):
     )
     image_prompt: str = Field(
         description=(
-            "Close-up portrait or single-subject scene description (one face/bust portrait, "
-            "one dragon, or one fortress) using full character names, without style boilerplate or negative words"
+            "Single-subject dark fantasy scene description (dragon in flight, ancient fortress, "
+            "glowing artifact, or dramatic rear/hooded silhouette of a character) using full names, "
+            "without style boilerplate or negative words"
         )
     )
     new_characters: list[CharacterEntry] = Field(
@@ -104,7 +105,7 @@ class ShortScript(BaseModel):
     title: str = Field(description="Punchy Shorts title under 85 chars")
     description: str = Field(description="Short description with #Shorts and canon notes")
     tags: list[str] = Field(description="6-10 concise tags")
-    beats: list[SceneBeat] = Field(description="6-7 beats totaling ~130-155 spoken words")
+    beats: list[SceneBeat] = Field(description="6 beats totaling ~125-150 spoken words")
 
 
 SYSTEM_PROMPT = """
@@ -112,12 +113,12 @@ You write scripts for 'Throne Chronicles', a YouTube Shorts channel covering
 George R.R. Martin's A Song of Ice and Fire / Fire & Blood books and how they
 compare to Game of Thrones and House of the Dragon.
 - Hook the viewer calmly in beat 1.
-- Keep total narration around 130-155 words across 6-7 beats (~45-55 seconds at a calm pace).
+- Keep total narration around 125-150 words across 6 beats (~45-52 seconds at a calm pace).
 - Clearly distinguish book canon from TV adaptation changes when relevant.
-- In image_prompt, frame human characters as dramatic close-up head-and-shoulders portraits
-  (or dramatic rear silhouettes) so facial details render crisply; never place tiny distant faces
-  in wide crowd shots.
-- Keep each shot focused on ONE clear subject (one character, one dragon, or one fortress)
+- In image_prompt, favor epic environmental shots, dragons in flight, ancient castles,
+  glowing artifacts, and dramatic rear or hooded silhouettes of characters rather than
+  tight unobstructed close-up faces.
+- Keep each shot focused on ONE clear subject (one character silhouette, one dragon, or one fortress)
   using full names (e.g., 'Aegon Targaryen', 'Balerion', 'Harrenhal').
 - Never use plural words like 'heads', 'dragons', or 'wings' when describing a dragon, and never use
   words like 'no', 'without', 'extra', or 'cross' in image_prompt or new_characters.
@@ -293,11 +294,11 @@ def _fallback_script(topic: str) -> ShortScript:
                     "When Aegon Targaryen landed in Westeros, King Harren laughed "
                     "from inside Harrenhal's towering stone walls."
                 ),
-                image_prompt="Close-up portrait of Aegon Targaryen looking over dark storm clouds",
+                image_prompt="Dramatic rear silhouette of Aegon Targaryen on a rocky cliff overlooking dark storm clouds",
                 new_characters=[
                     CharacterEntry(
                         name="aegon targaryen",
-                        appearance="tall warrior with silver-gold hair, violet eyes, black scale armor, dark crimson cloak",
+                        appearance="tall warrior with silver-gold hair, black scale armor, dark crimson cloak",
                     )
                 ],
             ),
@@ -428,68 +429,30 @@ async def make_script(
     return _fallback_script(topic)
 
 
-def _fetch_hf_image(prompt_str: str, out_path: Path, hf_token: str, retries: int = 3) -> Path:
-    hf_base = "https://" + "router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell"
-    headers = {
-        "Authorization": f"Bearer {hf_token}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "inputs": prompt_str,
-        "parameters": {
-            "width": 768,
-            "height": 1344,
-            "num_inference_steps": 4,
-        },
-    }
+def _fetch_hf_provider_image(prompt_str: str, out_path: Path, hf_token: str) -> Path:
+    client = InferenceClient(provider="auto", api_key=hf_token)
+    models = [
+        ("black-forest-labs/FLUX.1-dev", 24),
+        ("black-forest-labs/FLUX.1-schnell", 4),
+    ]
     last_err: Exception | None = None
-    for attempt in range(1, retries + 1):
+    for model_id, steps in models:
         try:
-            resp = requests.post(hf_base, headers=headers, json=payload, timeout=120)
-            if resp.status_code == 503:
-                time.sleep(8 * attempt)
-                continue
-            if not resp.ok:
-                raise RuntimeError(f"HF HTTP {resp.status_code}: {resp.text[:250]}")
-            if len(resp.content) < 5000:
-                raise ValueError("Hugging Face returned an unexpectedly small payload.")
-            out_path.write_bytes(resp.content)
-            return out_path
+            print(f"Generating watermark-free image via Hugging Face ({model_id})...")
+            image = client.text_to_image(
+                prompt_str,
+                model=model_id,
+                width=768,
+                height=1344,
+                num_inference_steps=steps,
+            )
+            image.save(str(out_path))
+            if out_path.exists() and out_path.stat().st_size > 5000:
+                return out_path
         except Exception as exc:
             last_err = exc
-            if attempt < retries:
-                time.sleep(3 * attempt)
-    raise RuntimeError(f"Hugging Face image fetch failed after {retries} attempts: {last_err}")
-
-
-def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 5) -> Path:
-    encoded = quote(prompt_str, safe="")
-    pollinations_base = "https://" + "image.pollinations.ai/prompt/"
-    poll_key = os.environ.get("POLLINATIONS_API_KEY", "").strip()
-    key_param = f"&key={poll_key}" if poll_key else ""
-    url = f"{pollinations_base}{encoded}?width=768&height=1344&model=flux&nologo=true{key_param}"
-    headers = {"Authorization": f"Bearer {poll_key}"} if poll_key else {}
-    last_err: Exception | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            resp = requests.get(url, headers=headers, timeout=45)
-            if resp.status_code == 402 or "FREE_LIMIT" in resp.text:
-                match = re.search(r"Retry after (\d+)s", resp.text)
-                wait_sec = (int(match.group(1)) + 3) if match else 47
-                print(f"Pollinations rate limit — waiting {wait_sec}s...")
-                time.sleep(wait_sec)
-                continue
-            if not resp.ok:
-                raise RuntimeError(f"Pollinations HTTP {resp.status_code}: {resp.text[:200]}")
-            if len(resp.content) < 5000:
-                raise ValueError("Pollinations returned an unexpectedly small payload.")
-            out_path.write_bytes(resp.content)
-            return out_path
-        except Exception as exc:
-            last_err = exc
-            if attempt < retries:
-                time.sleep(3 * attempt)
-    raise RuntimeError(f"Pollinations fallback failed after {retries} attempts: {last_err}")
+            print(f"Hugging Face {model_id} failed: {exc}")
+    raise RuntimeError(f"Hugging Face image generation failed: {last_err}")
 
 
 def fetch_beat_image(
@@ -507,9 +470,10 @@ def fetch_beat_image(
     prompt_str = inject_character_consistency(scene_prompt, bible)
     account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
     api_token = os.environ.get("CF_API_TOKEN", "").strip()
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
 
     if account_id and api_token:
-        base_url = "https://" + "api.cloudflare.com/client/v4/accounts"
+        base_url = "https://api.cloudflare.com/client/v4/accounts"
         model_path = "ai/run/@cf/black-forest-labs/flux-1-schnell"
         url = f"{base_url}/{account_id}/{model_path}"
         headers = {
@@ -522,49 +486,7 @@ def fetch_beat_image(
             try:
                 resp = requests.post(url, headers=headers, json=payload, timeout=45)
                 if resp.status_code == 429 or "4006" in resp.text:
-                    print("Cloudflare daily neuron quota reached — switching to Pollinations...")
-                    return _fetch_pollinations_image(prompt_str, out_path, retries=5)
-                if not resp.ok:
-                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
-                data = resp.json()
-                b64_img = data.get("result", {}).get("image")
-                if not b64_img:
-                    raise ValueError(f"Unexpected Cloudflare AI response: {data}")
-                out_path.write_bytes(base64.b64decode(b64_img))
-                return out_path
-            except Exception as exc:
-                if "429" in str(exc) or "4006" in str(exc):
-                    print("Cloudflare daily neuron quota reached — switching to Pollinations...")
-                    return _fetch_pollinations_image(prompt_str, out_path, retries=5)
-                if attempt < retries:
-                    time.sleep(2 * attempt)
-
-    return _fetch_pollinations_image(prompt_str, out_path, retries=5)
-    if not force_regen and out_path.exists() and out_path.stat().st_size > 0:
-        print(f"Reusing existing image {out_path}")
-        return out_path
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    prompt_str = inject_character_consistency(scene_prompt, bible)
-    account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
-    api_token = os.environ.get("CF_API_TOKEN", "").strip()
-    hf_token = os.environ.get("HF_TOKEN", "").strip()
-
-    if account_id and api_token:
-        base_url = "https://" + "api.cloudflare.com/client/v4/accounts"
-        model_path = "ai/run/@cf/black-forest-labs/flux-1-schnell"
-        url = f"{base_url}/{account_id}/{model_path}"
-        headers = {
-            "Authorization": f"Bearer {api_token}",
-            "Content-Type": "application/json",
-        }
-        payload = {"prompt": prompt_str, "steps": 4}
-
-        for attempt in range(1, retries + 1):
-            try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=120)
-                if resp.status_code == 429 or "4006" in resp.text:
-                    print("Cloudflare daily neuron quota reached — switching to fallback...")
+                    print("Cloudflare daily neuron quota reached — switching to Hugging Face...")
                     break
                 if not resp.ok:
                     raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
@@ -576,19 +498,18 @@ def fetch_beat_image(
                 return out_path
             except Exception as exc:
                 if "429" in str(exc) or "4006" in str(exc):
-                    print("Cloudflare daily neuron quota reached — switching to fallback...")
+                    print("Cloudflare daily neuron quota reached — switching to Hugging Face...")
                     break
                 if attempt < retries:
                     time.sleep(2 * attempt)
 
     if hf_token:
-        try:
-            print("Generating watermark-free image via Hugging Face FLUX.1-schnell...")
-            return _fetch_hf_image(prompt_str, out_path, hf_token=hf_token, retries=retries)
-        except Exception as exc:
-            print(f"Hugging Face fallback failed ({exc}); trying Pollinations...")
+        return _fetch_hf_provider_image(prompt_str, out_path, hf_token=hf_token)
 
-    return _fetch_pollinations_image(prompt_str, out_path, retries=5)
+    raise RuntimeError(
+        "Cloudflare neuron quota reached and HF_TOKEN is not configured. "
+        "Aborting run to avoid low-quality watermarked images."
+    )
 
 
 async def make_audio_with_word_timings(
@@ -783,7 +704,8 @@ def render_mp4(items: list[tuple[Path, Path, str, list[dict]]], out_mp4: Path) -
             fps=30,
             codec="libx264",
             audio_codec="aac",
-            preset="fast",
+            preset="ultrafast",
+            threads=4,
         )
         return out_mp4
     finally:
@@ -934,7 +856,7 @@ async def main(do_upload: bool = False):
 
     if do_upload:
         vid_id = upload_short(out_mp4, script, privacy_status="public")
-        yt_base = "https://" + "[youtube.com/shorts/](https://youtube.com/shorts/)"
+        yt_base = "https://youtube.com/shorts/"
         print(f"Uploaded public Short: {yt_base}{vid_id}")
         mark_topic_posted(topic, topics_file)
         print("Updated topics.json")
