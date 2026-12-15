@@ -5,6 +5,7 @@ import os
 import re
 import time
 from pathlib import Path
+from urllib.parse import quote
 from dotenv import load_dotenv
 import edge_tts
 from google import genai
@@ -416,6 +417,29 @@ async def make_script(
     return _fallback_script(topic)
 
 
+def _fetch_pollinations_image(prompt_str: str, out_path: Path, retries: int = 3) -> Path:
+    encoded = quote(prompt_str, safe="")
+    url = (
+        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){encoded}"
+        "?width=1080&height=1920&model=flux&nologo=true"
+    )
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.get(url, timeout=120)
+            if not resp.ok:
+                raise RuntimeError(f"Pollinations HTTP {resp.status_code}: {resp.text[:200]}")
+            if len(resp.content) < 5000:
+                raise ValueError("Pollinations returned an unexpectedly small payload.")
+            out_path.write_bytes(resp.content)
+            return out_path
+        except Exception as exc:
+            last_err = exc
+            if attempt < retries:
+                time.sleep(2 * attempt)
+    raise RuntimeError(f"Pollinations fallback failed after {retries} attempts: {last_err}")
+
+
 def fetch_beat_image(
     scene_prompt: str,
     out_path: Path,
@@ -428,46 +452,42 @@ def fetch_beat_image(
         return out_path
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    prompt_str = inject_character_consistency(scene_prompt, bible)
     account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
     api_token = os.environ.get("CF_API_TOKEN", "").strip()
-    if not account_id or not api_token:
-        raise RuntimeError(
-            "CF_ACCOUNT_ID and CF_API_TOKEN are required in .env for Cloudflare Workers AI."
-        )
 
-    base_url = "https://" + "api.cloudflare.com/client/v4/accounts"
-    model_path = "ai/run/@cf/black-forest-labs/flux-1-schnell"
-    url = f"{base_url}/{account_id}/{model_path}"
-    headers = {
-        "Authorization": f"Bearer {api_token}",
-        "Content-Type": "application/json",
-    }
-    prompt_str = inject_character_consistency(scene_prompt, bible)
-    payload = {
-        "prompt": prompt_str,
-        "steps": 4,
-    }
+    if account_id and api_token:
+        base_url = "https://" + "api.cloudflare.com/client/v4/accounts"
+        model_path = "ai/run/@cf/black-forest-labs/flux-1-schnell"
+        url = f"{base_url}/{account_id}/{model_path}"
+        headers = {
+            "Authorization": f"Bearer {api_token}",
+            "Content-Type": "application/json",
+        }
+        payload = {"prompt": prompt_str, "steps": 4}
 
-    last_err: Exception | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=120)
-            if not resp.ok:
-                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
-            data = resp.json()
-            b64_img = data.get("result", {}).get("image")
-            if not b64_img:
-                raise ValueError(f"Unexpected Cloudflare AI response: {data}")
-            out_path.write_bytes(base64.b64decode(b64_img))
-            return out_path
-        except Exception as exc:
-            last_err = exc
-            if attempt < retries:
-                time.sleep(2 * attempt)
+        for attempt in range(1, retries + 1):
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=120)
+                if resp.status_code == 429 or "4006" in resp.text:
+                    print("Cloudflare daily neuron quota reached — switching to Pollinations fallback...")
+                    return _fetch_pollinations_image(prompt_str, out_path, retries=retries)
+                if not resp.ok:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                data = resp.json()
+                b64_img = data.get("result", {}).get("image")
+                if not b64_img:
+                    raise ValueError(f"Unexpected Cloudflare AI response: {data}")
+                out_path.write_bytes(base64.b64decode(b64_img))
+                return out_path
+            except Exception as exc:
+                if "429" in str(exc) or "4006" in str(exc):
+                    print("Cloudflare daily neuron quota reached — switching to Pollinations fallback...")
+                    return _fetch_pollinations_image(prompt_str, out_path, retries=retries)
+                if attempt < retries:
+                    time.sleep(2 * attempt)
 
-    raise RuntimeError(
-        f"Failed to fetch image for {out_path} after {retries} attempts: {last_err}"
-    )
+    return _fetch_pollinations_image(prompt_str, out_path, retries=retries)
 
 
 async def make_audio_with_word_timings(
