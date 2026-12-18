@@ -455,11 +455,21 @@ def _fetch_hf_provider_image(prompt_str: str, out_path: Path, hf_token: str) -> 
     raise RuntimeError(f"Hugging Face image generation failed: {last_err}")
 
 
+def _is_cloudflare_daily_quota_error(status_code: int, body_text: str) -> bool:
+    lowered = body_text.lower()
+    return (
+        "4006" in lowered
+        or "daily free allocation" in lowered
+        or "neurons remaining" in lowered
+        or (status_code == 429 and ("quota" in lowered or "daily" in lowered))
+    )
+
+
 def fetch_beat_image(
     scene_prompt: str,
     out_path: Path,
     bible: dict[str, str],
-    retries: int = 2,
+    retries: int = 3,
     force_regen: bool = False,
 ) -> Path:
     if not force_regen and out_path.exists() and out_path.stat().st_size > 0:
@@ -471,6 +481,8 @@ def fetch_beat_image(
     account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
     api_token = os.environ.get("CF_API_TOKEN", "").strip()
     hf_token = os.environ.get("HF_TOKEN", "").strip()
+
+    cf_quota_exhausted = False
 
     if account_id and api_token:
         base_url = "https://api.cloudflare.com/client/v4/accounts"
@@ -484,31 +496,61 @@ def fetch_beat_image(
 
         for attempt in range(1, retries + 1):
             try:
-                resp = requests.post(url, headers=headers, json=payload, timeout=45)
-                if resp.status_code == 429 or "4006" in resp.text:
-                    print("Cloudflare daily neuron quota reached — switching to Hugging Face...")
+                resp = requests.post(url, headers=headers, json=payload, timeout=75)
+                body_preview = resp.text[:300]
+
+                if _is_cloudflare_daily_quota_error(resp.status_code, body_preview):
+                    print(
+                        f"Cloudflare daily neuron quota reached (HTTP {resp.status_code}): "
+                        f"{body_preview} — switching to Hugging Face..."
+                    )
+                    cf_quota_exhausted = True
                     break
+
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    if attempt < retries:
+                        wait_s = 5 * attempt
+                        print(
+                            f"Cloudflare transient HTTP {resp.status_code} "
+                            f"(attempt {attempt}/{retries}). Retrying in {wait_s}s... "
+                            f"({body_preview})"
+                        )
+                        time.sleep(wait_s)
+                        continue
+                    raise RuntimeError(
+                        f"Cloudflare HTTP {resp.status_code} after {retries} attempts: {body_preview}"
+                    )
+
                 if not resp.ok:
-                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                    raise RuntimeError(f"Cloudflare HTTP {resp.status_code}: {body_preview}")
+
                 data = resp.json()
                 b64_img = data.get("result", {}).get("image")
                 if not b64_img:
-                    raise ValueError(f"Unexpected Cloudflare AI response: {data}")
+                    raise ValueError(f"Unexpected Cloudflare AI response: {str(data)[:300]}")
                 out_path.write_bytes(base64.b64decode(b64_img))
                 return out_path
-            except Exception as exc:
-                if "429" in str(exc) or "4006" in str(exc):
-                    print("Cloudflare daily neuron quota reached — switching to Hugging Face...")
-                    break
+            except requests.RequestException as exc:
                 if attempt < retries:
-                    time.sleep(2 * attempt)
+                    wait_s = 5 * attempt
+                    print(
+                        f"Cloudflare request error (attempt {attempt}/{retries}): {exc}. "
+                        f"Retrying in {wait_s}s..."
+                    )
+                    time.sleep(wait_s)
+                    continue
+                print(f"Cloudflare image generation failed after {retries} attempts: {exc}")
 
     if hf_token:
         return _fetch_hf_provider_image(prompt_str, out_path, hf_token=hf_token)
 
+    if cf_quota_exhausted:
+        raise RuntimeError(
+            "Cloudflare neuron quota reached and HF_TOKEN is not configured. "
+            "Aborting run to avoid low-quality watermarked images."
+        )
     raise RuntimeError(
-        "Cloudflare neuron quota reached and HF_TOKEN is not configured. "
-        "Aborting run to avoid low-quality watermarked images."
+        "Cloudflare image generation failed and HF_TOKEN is not configured."
     )
 
 
@@ -848,6 +890,9 @@ async def main(do_upload: bool = False):
             work_dir / f"beat_{idx:02d}.mp3",
         )
         beat_items.append((img, mp3, beat.narration, word_events))
+
+        if idx < len(script.beats):
+            time.sleep(3)
 
     out_mp4 = work_dir / "short_preview.mp4"
     print("Rendering MP4...")
